@@ -16,6 +16,8 @@ interface PromiseInfo {
   finallyCallbacks: ChainedCallback[];
   onResolve: Array<(value: any) => void>;
   onReject: Array<(error: any) => void>;
+  /** Resolved with another promise and waiting on it (spec: [[AlreadyResolved]] while still pending). */
+  lockedIn?: boolean;
 }
 
 interface ChainedCallback {
@@ -630,22 +632,30 @@ function createPromise(ctx: ExecutionContext, state: PromiseState = 'pending', v
 
 function resolvePromise(ctx: ExecutionContext, promiseId: string, value: any): void {
   const promise = ctx.promises.get(promiseId);
-  if (!promise || promise.state !== 'pending') return;
+  if (!promise || promise.state !== 'pending' || promise.lockedIn) return;
 
-  if (value && typeof value === 'object' && value.__promiseId) {
+  if (value && typeof value === 'object' && value.__promiseId && value.__promiseId !== promiseId) {
     const inner = ctx.promises.get(value.__promiseId);
     if (inner) {
-      if (inner.state === 'resolved') {
-        resolvePromise(ctx, promiseId, inner.value);
-        return;
-      } else if (inner.state === 'rejected') {
-        rejectPromise(ctx, promiseId, inner.error);
-        return;
-      } else {
-        inner.onResolve.push((v) => resolvePromise(ctx, promiseId, v));
-        inner.onReject.push((e) => rejectPromise(ctx, promiseId, e));
-        return;
-      }
+      // Resolving with a promise is not immediate (ECMAScript §27.2.1.3.2 + §27.2.2.2):
+      // a NewPromiseResolveThenableJob microtask calls inner.then(...), and that
+      // reaction is a second microtask. So e.g. `async () => Promise.resolve(x)`
+      // settles 2 ticks later than `async () => x`.
+      promise.lockedIn = true;
+      const settle = (fulfilled: boolean, v: any) => {
+        promise.lockedIn = false;
+        if (fulfilled) resolvePromise(ctx, promiseId, v);
+        else rejectPromise(ctx, promiseId, v);
+      };
+      scheduleNativeMicrotask(ctx, () => {
+        if (inner.state === 'resolved') scheduleNativeMicrotask(ctx, () => settle(true, inner.value));
+        else if (inner.state === 'rejected') scheduleNativeMicrotask(ctx, () => settle(false, inner.error));
+        else {
+          inner.onResolve.push((v) => scheduleNativeMicrotask(ctx, () => settle(true, v)));
+          inner.onReject.push((e) => scheduleNativeMicrotask(ctx, () => settle(false, e)));
+        }
+      });
+      return;
     }
   }
 
@@ -660,9 +670,12 @@ function resolvePromise(ctx: ExecutionContext, promiseId: string, value: any): v
     });
   }
 
+  // .catch() has no fulfill handler: the value passes through, but still as a
+  // reaction job — one microtask tick (ECMAScript §27.2.2.1 NewPromiseReactionJob).
   for (const cb of promise.catchCallbacks) {
     if (cb.nextPromiseId) {
-      resolvePromise(ctx, cb.nextPromiseId, value);
+      const next = cb.nextPromiseId;
+      scheduleNativeMicrotask(ctx, () => resolvePromise(ctx, next, value));
     }
   }
 
@@ -680,14 +693,16 @@ function resolvePromise(ctx: ExecutionContext, promiseId: string, value: any): v
 
 function rejectPromise(ctx: ExecutionContext, promiseId: string, error: any): void {
   const promise = ctx.promises.get(promiseId);
-  if (!promise || promise.state !== 'pending') return;
+  if (!promise || promise.state !== 'pending' || promise.lockedIn) return;
 
   promise.state = 'rejected';
   promise.error = error;
 
+  // .then() has no reject handler: the rejection passes through as a one-tick reaction job.
   for (const cb of promise.thenCallbacks) {
     if (cb.nextPromiseId) {
-      rejectPromise(ctx, cb.nextPromiseId, error);
+      const next = cb.nextPromiseId;
+      scheduleNativeMicrotask(ctx, () => rejectPromise(ctx, next, error));
     }
   }
 
@@ -742,7 +757,7 @@ function registerThenCallback(ctx: ExecutionContext, promiseId: string, callback
         args: [promise.value], promiseId: nextPromiseId,
       });
     } else if (promise.state === 'rejected') {
-      rejectPromise(ctx, nextPromiseId, promise.error);
+      scheduleNativeMicrotask(ctx, () => rejectPromise(ctx, nextPromiseId, promise.error));
     } else {
       promise.thenCallbacks.push(chainedCb);
     }
@@ -770,7 +785,7 @@ function registerCatchCallback(ctx: ExecutionContext, promiseId: string, callbac
         args: [promise.error], promiseId: nextPromiseId,
       });
     } else if (promise.state === 'resolved') {
-      resolvePromise(ctx, nextPromiseId, promise.value);
+      scheduleNativeMicrotask(ctx, () => resolvePromise(ctx, nextPromiseId, promise.value));
     } else {
       promise.catchCallbacks.push(chainedCb);
     }
@@ -5718,8 +5733,17 @@ function processMicrotaskCallback(task: PendingMicrotask, ctx: ExecutionContext)
     if (task.body) executeCallbackBody(task.body, ctx, [], [], task.closureVars);
     ctx.steps.push({ type: 'pop-stack', line, data: {} });
     if (task.promiseId) {
-      if (task.finallyIsRejection) rejectPromise(ctx, task.promiseId, task.finallyValue);
-      else resolvePromise(ctx, task.promiseId, task.finallyValue);
+      // thenFinally/catchFinally (ECMAScript §27.2.5.3.1-2) return
+      // PromiseResolve(onFinally()).then(() => value) — an internal reaction (1 tick)
+      // whose promise then resolves the finally() promise as a thenable (2 more ticks).
+      const nextId = task.promiseId;
+      const { finallyValue, finallyIsRejection } = task;
+      const inner = createPromise(ctx);
+      scheduleNativeMicrotask(ctx, () => {
+        if (finallyIsRejection) rejectPromise(ctx, inner, finallyValue);
+        else resolvePromise(ctx, inner, finallyValue);
+      });
+      resolvePromise(ctx, nextId, { __promiseId: inner });
     }
   } else {
     const savedThrown = ctx.hasThrown;
